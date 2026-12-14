@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Solana Token Creator Checker</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--fg:#17181c;--mut:#666b76;--line:#dde0e6;--acc:#5b3fd1}
+@media(prefers-color-scheme:dark){:root{--bg:#111216;--card:#1a1c22;--fg:#eceef2;--mut:#9aa0ac;--line:#2e313a;--acc:#9b85ff}}
+body{font:15px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg);max-width:980px;margin:0 auto;padding:24px}
+label{display:block;font-weight:600;margin:14px 0 4px}
+input,textarea{width:100%;box-sizing:border-box;padding:9px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--fg);font:13px ui-monospace,monospace}
+input[type=number]{width:140px}
+button{margin:14px 8px 0 0;padding:9px 16px;border-radius:8px;border:1px solid var(--acc);background:var(--acc);color:#fff;font-weight:600;cursor:pointer}
+button:disabled{opacity:.45;cursor:default}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-top:14px}
+.mut{color:var(--mut);font-size:13px}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{text-align:left;padding:6px 8px;border-top:1px solid var(--line);white-space:nowrap}
+a{color:var(--acc)}
+code{word-break:break-all}
+</style>
+</head>
+<body>
+<h1>Solana Token Creator Checker</h1>
+<p class="mut">Scans each wallet's history for successful transactions it signed that initialized a new token mint (SPL Token or Token-2022, including launchpad mints). Read-only: it only needs public addresses. Never paste a private key or seed phrase.</p>
+
+<label for="addrs">Wallet addresses <span class="mut">(one per line, or separated by commas/spaces)</span></label>
+<textarea id="addrs" rows="8"></textarea>
+<label for="max">Max transactions to scan per wallet</label>
+<input id="max" type="number" min="100" step="100" value="5000">
+<div>
+<button id="go">Check wallets</button><button id="stop" disabled>Stop</button><button id="csv" disabled>Download CSV</button>
+</div>
+<p id="status" class="mut" role="status"></p>
+<div id="out"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const B58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+let stopped = false, results = [], useFallback = false, last = 0;
+
+async function rpc(method, params) {
+  for (let attempt = 0; ; attempt++) {
+    if (stopped) throw new Error('Stopped');
+    const wait = last + 120 - Date.now();
+    if (wait > 0) await sleep(wait);
+    last = Date.now();
+    let res, body;
+    try {
+      res = await fetch('/api/rpc', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({method, params})
+      });
+      body = await res.json().catch(() => null);
+    } catch (e) {
+      if (attempt >= 4) throw new Error('Network error: ' + e.message);
+      await sleep(1000 * 2 ** attempt); continue;
+    }
+    if ((res.status === 429 || res.status >= 500) && attempt < 5) { await sleep(1000 * 2 ** attempt); continue; }
+    if (res.status === 401) throw new Error('Not authorized: reload the page, or check the server\'s Helius key');
+    if (!res.ok || !body || body.error) {
+      const err = new Error(body?.error?.message || 'HTTP ' + res.status);
+      err.code = body?.error?.code; err.status = res.status;
+      throw err;
+    }
+    return body.result;
+  }
+}
+
+// Pull every mint initialization out of one transaction that this wallet signed.
+function findMints(tx, wallet) {
+  if (!tx || !tx.meta || tx.meta.err) return [];
+  const keys = tx.transaction.message.accountKeys;
+  if (!keys.some(k => k.pubkey === wallet && k.signer)) return [];
+  const ins = [...tx.transaction.message.instructions,
+               ...(tx.meta.innerInstructions || []).flatMap(i => i.instructions)];
+  return ins.filter(i => i.program === 'spl-token' && /^initializeMint2?$/.test(i.parsed?.type))
+    .map(i => ({
+      mint: i.parsed.info.mint,
+      decimals: i.parsed.info.decimals,
+      role: keys[0].pubkey === wallet ? 'Fee payer' : 'Co-signer',
+      time: tx.blockTime,
+      signature: tx.transaction.signatures[0]
+    }));
+}
+
+// Fast path: Helius getTransactionsForAddress (100 transactions per call).
+async function scanFast(wallet, max, onTx) {
+  let token = null, count = 0;
+  do {
+    const opts = {transactionDetails: 'full', encoding: 'jsonParsed', limit: Math.min(100, max - count),
+                  maxSupportedTransactionVersion: 1, filters: {status: 'succeeded'}};
+    if (token) opts.paginationToken = token;
+    const r = await rpc('getTransactionsForAddress', [wallet, opts]);
+    r.data.forEach(onTx);
+    count += r.data.length;
+    token = r.data.length ? r.paginationToken : null;
+    $('status').textContent = `Scanning ${wallet.slice(0, 6)}… ${count} transactions`;
+  } while (token && count < max);
+  return {count, complete: !token};
+}
+
+// Fallback: standard Solana RPC, one request per transaction.
+async function scanStandard(wallet, max, onTx) {
+  let before, count = 0, seen = 0;
+  while (seen < max) {
+    const limit = Math.min(1000, max - seen);
+    const sigs = await rpc('getSignaturesForAddress', [wallet, before ? {limit, before} : {limit}]);
+    for (const s of sigs) {
+      seen++;
+      if (s.err) continue;
+      const tx = await rpc('getTransaction', [s.signature, {encoding: 'jsonParsed', maxSupportedTransactionVersion: 1}]);
+      if (!tx) throw new Error('A transaction could not be retrieved');
+      onTx(tx); count++;
+      $('status').textContent = `Scanning ${wallet.slice(0, 6)}… ${seen} transactions`;
+    }
+    if (sigs.length < limit) return {count: seen, complete: true};
+    before = sigs[sigs.length - 1].signature;
+  }
+  return {count: seen, complete: false};
+}
+
+async function scan(wallet, max) {
+  const found = new Map();
+  const onTx = tx => findMints(tx, wallet).forEach(m => found.set(m.mint, m));
+  const r = {wallet, tokens: [], count: 0, complete: false, error: null};
+  try {
+    let s;
+    if (!useFallback) {
+      try { s = await scanFast(wallet, max, onTx); }
+      catch (e) {
+        // Method missing or not included in this plan: use standard RPC instead.
+        if (e.status !== 403 && e.code !== -32601 && !/plan|not found|not available|upgrade/i.test(e.message)) throw e;
+        useFallback = true;
+      }
+    }
+    if (useFallback) s = await scanStandard(wallet, max, onTx);
+    Object.assign(r, s);
+  } catch (e) { r.error = e.message; }
+  r.tokens = [...found.values()];
+  return r;
+}
+
+async function addNames(tokens) {
+  try {
+    for (let i = 0; i < tokens.length; i += 100) {
+      const batch = tokens.slice(i, i + 100);
+      const assets = await rpc('getAssetBatch', {ids: batch.map(t => t.mint)});
+      const byId = new Map(assets.filter(Boolean).map(a => [a.id, a]));
+      batch.forEach(t => {
+        const m = byId.get(t.mint)?.content?.metadata;
+        t.name = m?.name || ''; t.symbol = m?.symbol || '';
+      });
+    }
+  } catch (e) { /* names are optional */ }
+}
+
+function el(tag, text, cls) {
+  const n = document.createElement(tag);
+  if (text !== undefined) n.textContent = text;
+  if (cls) n.className = cls;
+  return n;
+}
+function link(text, url) {
+  const a = el('a', text); a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer';
+  return a;
+}
+const kind = t => t.decimals === 0 ? 'NFT or collectible' : t.mint.endsWith('pump') ? 'Token (pump suffix)' : 'Token';
+
+function verdict(r) {
+  const n = r.tokens.length;
+  if (r.error) return `Incomplete (${r.error}). ${n} mint(s) found before it failed.`;
+  if (!r.complete) return `${n} mint(s) in the newest ${r.count} transactions. Older history NOT checked; raise the max.`;
+  return n ? `Yes: ${n} mint(s) found (${r.count} transactions checked)` : `No mints found (${r.count} transactions checked)`;
+}
+
+function render(r) {
+  const card = el('div', undefined, 'card');
+  card.append(el('code', r.wallet), el('div', verdict(r)));
+  if (r.tokens.length) {
+    const table = el('table'), head = el('tr');
+    ['Name', 'Type', 'Mint address', 'Decimals', 'Wallet role', 'Date (UTC)', 'Transaction'].forEach(h => head.append(el('th', h)));
+    table.append(head);
+    r.tokens.forEach(t => {
+      const tr = el('tr');
+      const cells = [
+        [t.name, t.symbol && `(${t.symbol})`].filter(Boolean).join(' ') || '—',
+        kind(t),
+        link(t.mint, 'https://solscan.io/token/' + encodeURIComponent(t.mint)),
+        String(t.decimals), t.role,
+        t.time ? new Date(t.time * 1000).toISOString().slice(0, 10) : '—',
+        link('view', 'https://solscan.io/tx/' + encodeURIComponent(t.signature))
+      ];
+      cells.forEach(c => { const td = el('td'); td.append(c); tr.append(td); });
+      table.append(tr);
+    });
+    const wrap = el('div', undefined, 'scroll'); wrap.append(table); card.append(wrap);
+  }
+  $('out').append(card);
+}
+
+$('go').onclick = async () => {
+  const all = [...new Set($('addrs').value.split(/[\s,;]+/).filter(Boolean))];
+  const valid = all.filter(a => B58.test(a)), bad = all.filter(a => !B58.test(a));
+  if (!valid.length) return $('status').textContent = 'No valid wallet addresses found.';
+  const max = Math.max(1, parseInt($('max').value, 10) || 5000);
+  stopped = false; useFallback = false; results = []; $('out').textContent = '';
+  $('go').disabled = true; $('stop').disabled = false; $('csv').disabled = true;
+  if (bad.length) $('out').append(el('div', `Skipped ${bad.length} invalid entr${bad.length === 1 ? 'y' : 'ies'} (not shown).`, 'card'));
+  for (const w of valid) {
+    if (stopped) break;
+    const r = await scan(w, max);
+    await addNames(r.tokens);
+    results.push(r); render(r);
+  }
+  $('status').textContent = `${stopped ? 'Stopped' : 'Done'}: ${results.length} of ${valid.length} wallet(s) processed.`;
+  $('go').disabled = false; $('stop').disabled = true; $('csv').disabled = !results.length;
+};
+$('stop').onclick = () => { stopped = true; };
+
+$('csv').onclick = () => {
+  const q = v => { let s = String(v ?? ''); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return '"' + s.replace(/"/g, '""') + '"'; };
+  const rows = [['wallet', 'result', 'name', 'symbol', 'type', 'mint', 'decimals', 'role', 'date', 'transaction']];
+  results.forEach(r => {
+    if (!r.tokens.length) rows.push([r.wallet, verdict(r)]);
+    r.tokens.forEach(t => rows.push([r.wallet, verdict(r), t.name, t.symbol, kind(t), t.mint, t.decimals, t.role,
+      t.time ? new Date(t.time * 1000).toISOString() : '', t.signature]));
+  });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([rows.map(r => r.map(q).join(',')).join('\n')], {type: 'text/csv'}));
+  a.download = 'solana-token-creators.csv'; a.click();
+};
+</script>
+</body>
+</html>
