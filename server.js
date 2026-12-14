@@ -3,7 +3,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
-const { HELIUS_API_KEY, APP_PASSWORD, PORT = 3000 } = process.env;
+const { APP_PASSWORD, PORT = 3000 } = process.env;
+// Tolerate common paste mistakes: spaces, quotes, or the whole RPC URL instead of just the key.
+let HELIUS_API_KEY = (process.env.HELIUS_API_KEY || '').trim().replace(/^["']|["']$/g, '');
+HELIUS_API_KEY = (HELIUS_API_KEY.match(/api-key=([^&\s]+)/) || [, HELIUS_API_KEY])[1];
 if (!HELIUS_API_KEY || !APP_PASSWORD) {
   console.error('Set the HELIUS_API_KEY and APP_PASSWORD environment variables.');
   process.exit(1);
@@ -45,6 +48,10 @@ async function proxy(req, res) {
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
       signal: AbortSignal.timeout(30000)
     });
+    if (upstream.status === 401) {
+      console.error('Helius rejected HELIUS_API_KEY (length ' + HELIUS_API_KEY.length + ')');
+      return fail(res, 400, 'Helius rejected the server\'s API key. Check HELIUS_API_KEY in Railway and redeploy');
+    }
     send(res, upstream.status, await upstream.text());
   } catch {
     fail(res, 502, 'Could not reach Helius');

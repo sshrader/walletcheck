@@ -60,7 +60,7 @@ async function rpc(method, params) {
       await sleep(1000 * 2 ** attempt); continue;
     }
     if ((res.status === 429 || res.status >= 500) && attempt < 5) { await sleep(1000 * 2 ** attempt); continue; }
-    if (res.status === 401) throw new Error('Not authorized: reload the page, or check the server\'s Helius key');
+    if (res.status === 401) throw new Error('Wrong password: reload the page and sign in again');
     if (!res.ok || !body || body.error) {
       const err = new Error(body?.error?.message || 'HTTP ' + res.status);
       err.code = body?.error?.code; err.status = res.status;
